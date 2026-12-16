@@ -1,0 +1,27 @@
+package com.gopal.fooddonation;
+import java.time.*; import java.util.*;
+import jakarta.validation.Valid; import jakarta.validation.constraints.*;
+import org.springframework.beans.factory.annotation.Value; import org.springframework.boot.CommandLineRunner; import org.springframework.context.annotation.Bean; import org.springframework.http.HttpStatus; import org.springframework.security.crypto.password.PasswordEncoder; import org.springframework.security.oauth2.jwt.*; import org.springframework.security.oauth2.jose.jws.MacAlgorithm; import org.springframework.security.core.Authentication; import org.springframework.web.bind.annotation.*; import org.springframework.web.server.ResponseStatusException; import org.springframework.dao.DataIntegrityViolationException; import org.springframework.dao.OptimisticLockingFailureException;
+@RestController @RequestMapping("/api") public class Api {
+ final Accounts users; final Donations donations; final PasswordEncoder passwords; final JwtEncoder jwt;
+ Api(Accounts u, Donations d, PasswordEncoder p, JwtEncoder j){users=u;donations=d;passwords=p;jwt=j;}
+ record Credentials(@Email @NotBlank String email,@NotBlank @Size(min=8,max=64) String password){}
+ record Registration(@Email @NotBlank String email,@NotBlank @Size(min=8,max=64) String password,@NotBlank String role){}
+ record Input(@NotBlank @Size(max=120) String food,@Min(1) @Max(10000) int servings,@NotBlank @Size(max=250) String address,@Size(max=250) String notes,@NotNull @Future LocalDateTime expiresAt){}
+ String email(String e){return e.trim().toLowerCase(Locale.ROOT);}
+ ResponseStatusException error(HttpStatus s,String m){return new ResponseStatusException(s,m);}
+ void create(String e,String p,String r){Account a=new Account();a.email=email(e);a.passwordHash=passwords.encode(p);a.role=r;users.save(a);}
+ @Bean CommandLineRunner seed(@Value("${app.admin.password}") String p){return args->{if(p.length()<8)throw new IllegalArgumentException("Admin password too short");if(users.findByEmail("admin@example.com").isEmpty())create("admin@example.com",p,"ADMIN");};}
+ @PostMapping("/auth/register") @ResponseStatus(HttpStatus.CREATED) Map<String,String> register(@Valid @RequestBody Registration c){if(!Set.of("DONOR","NGO").contains(c.role()))throw error(HttpStatus.BAD_REQUEST,"Invalid role");if(users.findByEmail(email(c.email())).isPresent())throw error(HttpStatus.CONFLICT,"Email exists");create(c.email(),c.password(),c.role());return Map.of("message","Registered");}
+ @PostMapping("/auth/login") Map<String,String> login(@Valid @RequestBody Credentials c){Account a=users.findByEmail(email(c.email())).orElseThrow(()->error(HttpStatus.UNAUTHORIZED,"Invalid credentials"));if(!passwords.matches(c.password(),a.passwordHash))throw error(HttpStatus.UNAUTHORIZED,"Invalid credentials");Instant now=Instant.now();String token=jwt.encode(JwtEncoderParameters.from(JwsHeader.with(MacAlgorithm.HS256).build(),JwtClaimsSet.builder().subject(a.email).issuedAt(now).expiresAt(now.plusSeconds(3600)).claim("role",a.role).build())).getTokenValue();return Map.of("token",token,"role",a.role,"email",a.email);}
+ @GetMapping("/donations") List<Donation> list(Authentication a){boolean admin=a.getAuthorities().stream().anyMatch(x->x.getAuthority().equals("ROLE_ADMIN"));return donations.findAll().stream().filter(d->admin||a.getName().equals(d.donor)||a.getName().equals(d.claimant)||(d.status.equals("AVAILABLE")&&d.expiresAt.isAfter(LocalDateTime.now())&&a.getAuthorities().stream().anyMatch(x->x.getAuthority().equals("ROLE_NGO")))).toList();}
+ @PostMapping("/donor/donations") Donation add(Authentication a,@Valid @RequestBody Input i){Donation d=new Donation();d.donor=a.getName();d.food=i.food();d.servings=i.servings();d.address=i.address();d.notes=i.notes();d.expiresAt=i.expiresAt();return donations.save(d);}
+ Donation find(Long id){return donations.findById(id).orElseThrow(()->error(HttpStatus.NOT_FOUND,"Not found"));}
+ void require(boolean ok){if(!ok)throw error(HttpStatus.CONFLICT,"Action not permitted in current state");}
+ @PostMapping("/ngo/donations/{id}/claim") Donation claim(Authentication a,@PathVariable Long id){Donation d=find(id);require(d.status.equals("AVAILABLE")&&d.expiresAt.isAfter(LocalDateTime.now()));d.claimant=a.getName();d.status="CLAIMED";return donations.save(d);}
+ @PostMapping("/donor/donations/{id}/pickup") Donation pickup(Authentication a,@PathVariable Long id){Donation d=find(id);require(d.donor.equals(a.getName())&&d.status.equals("CLAIMED")&&d.expiresAt.isAfter(LocalDateTime.now()));d.status="PICKED_UP";return donations.save(d);}
+ @PostMapping("/ngo/donations/{id}/deliver") Donation deliver(Authentication a,@PathVariable Long id){Donation d=find(id);require(a.getName().equals(d.claimant)&&d.status.equals("PICKED_UP"));d.status="DELIVERED";return donations.save(d);}
+ @PostMapping("/donor/donations/{id}/cancel") Donation cancel(Authentication a,@PathVariable Long id){Donation d=find(id);require(d.donor.equals(a.getName())&&d.status.equals("AVAILABLE"));d.status="CANCELLED";return donations.save(d);}
+ @PostMapping("/admin/donations/{id}/cancel") Donation moderate(@PathVariable Long id){Donation d=find(id);require(Set.of("AVAILABLE","CLAIMED").contains(d.status));d.status="CANCELLED";return donations.save(d);}
+ @ExceptionHandler({DataIntegrityViolationException.class,OptimisticLockingFailureException.class}) @ResponseStatus(HttpStatus.CONFLICT) Map<String,String> conflict(){return Map.of("message","Conflicting update; refresh and retry");}
+}
